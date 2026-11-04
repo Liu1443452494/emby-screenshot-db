@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JAV-JHS
 // @namespace    JAV-JHS
-// @version      3.3.6.030
+// @version      3.3.6.032
 // @author       JAV-JHS
 // @description  Jav-鉴黄师 收藏、屏蔽、标记已下载; 屏蔽标签、屏蔽演员、同步收藏演员、新作品检测; 免VIP查看热播、Top250排行榜、Fc2ppv、可查看所有评论信息、相关清单; 支持云盘备份; 以图识图; 字幕搜索; JavDb|JavBus
 // @license      MIT
@@ -61,6 +61,8 @@
 // @connect      127.0.0.1
 // @connect      *
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        GM_openInTab
 // @grant        unsafeWindow
 // @run-at       document-idle
@@ -6313,13 +6315,15 @@ const translateText = async (text, sourceLang = "ja", targetLang = "zh-CN") => {
     }
 };
 
-// Emby 仅负责列表入库标记，不修改原有鉴定记录。
+// 本地TXT清单仅用于列表入库标记，保留原插件标识，不修改鉴定记录。
 class EmbyMatchPlugin extends BasePlugin {
     constructor() {
         super(...arguments);
         this.state = null;
         this.refreshVersion = 0;
         this.storageErrorShown = false;
+        this.importing = false;
+        this.snapshotKey = "jhs-local-library-snapshot-v1";
     }
     getName() {
         return "EmbyMatchPlugin";
@@ -6332,95 +6336,176 @@ class EmbyMatchPlugin extends BasePlugin {
                 top: 5px;
                 z-index: 11;
                 padding: 1px 7px;
-                border-radius: 10px;
-                background: #218c55;
-                color: #fff;
-                font-size: 12px;
+                border-radius: 12px;
+                border: 2px solid #111111;
+                box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+                background: #FFE600;
+                color: #111111;
+                font-size: 14px;
                 font-weight: bold;
-                line-height: 20px;
+                line-height: 22px;
                 white-space: nowrap;
                 pointer-events: none;
+            }
+            /* 细框跟随入库角标显示，向内描边，不改变海报尺寸。 */
+            .movie-list .item:not([data-hide="yes"]):has(> .jhs-emby-tag) .cover img,
+            .masonry .item:not([data-hide="yes"]):has(> .jhs-emby-tag) .movie-box .photo-frame img {
+                outline: 2px solid #FFE600;
+                outline-offset: -2px;
             }
         </style>`;
     }
     getSettingHtml() {
         return `
             <div style="margin-bottom: 15px;">
-                <div style="font-weight: bold; margin-bottom: 8px;">Emby 入库检测</div>
+                <div style="font-weight: bold; margin-bottom: 8px;">本地入库清单</div>
                 <div class="setting-item">
-                    <span class="setting-label">启用 Emby 入库检测:</span>
+                    <span class="setting-label">启用本地入库标记:</span>
                     <div class="form-content" style="text-align: right;">
-                        <input type="checkbox" id="enableEmbyMatch" class="mini-switch">
+                        <input type="checkbox" id="enableLocalLibraryMatch" class="mini-switch">
                     </div>
                 </div>
                 <div class="setting-item">
-                    <span class="setting-label">Emby 服务器地址:</span>
+                    <span class="setting-label">入库清单:</span>
                     <div class="form-content" style="max-width: none; flex: 1;">
-                        <input type="text" id="embyUrl" autocomplete="off" placeholder="服务地址，可包含端口和子路径">
+                        <button type="button" id="localLibraryImportBtn">导入入库 TXT</button>
+                        <input type="file" id="localLibraryTxtFile" accept=".txt,text/plain" style="display: none;">
                     </div>
                 </div>
-                <div class="setting-item">
-                    <span class="setting-label">Emby 接口密钥:</span>
-                    <div class="form-content" style="max-width: none; flex: 1;">
-                        <input type="password" id="embyApiKey" autocomplete="new-password" placeholder="填写 API Key">
-                    </div>
-                </div>
-                <div class="setting-item">
-                    <span class="setting-label">Emby 用户 ID:</span>
-                    <div class="form-content" style="max-width: none; flex: 1;">
-                        <input type="text" id="embyUserId" autocomplete="off" placeholder="填写 User ID">
-                    </div>
-                </div>
+                <div id="localLibraryImportStatus" style="color: #666; font-size: 12px; margin-top: 6px;">正在读取本地清单…</div>
                 <div style="color: #666; font-size: 12px; margin-top: 6px;">
-                    仅在影片列表标记“已入库”，保存设置后生效。填写服务地址，不要填写网页播放地址。配置随当前网站保存。
+                    请在工具中选择“导出全部 → TXT 链接列表”，再导入这里。新清单完整覆盖旧清单，本浏览器各支持网站共用，原有鉴定数据不变。启用开关保存设置后生效。
                 </div>
             </div>
         `;
     }
     loadForm(settingObj) {
-        $("#enableEmbyMatch").prop("checked", settingObj.enableEmbyMatch === YES);
-        $("#embyUrl").val(settingObj.embyUrl || "");
-        $("#embyApiKey").val(settingObj.embyApiKey || "");
-        $("#embyUserId").val(settingObj.embyUserId || "");
+        $("#enableLocalLibraryMatch").prop("checked", settingObj.enableLocalLibraryMatch !== NO);
+        $("#localLibraryImportBtn").off("click.localLibrary").on("click.localLibrary", () => {
+            if (!this.importing) document.getElementById("localLibraryTxtFile").click();
+        });
+        $("#localLibraryTxtFile").off("change.localLibrary").on("change.localLibrary", event => {
+            const file = event.currentTarget.files[0];
+            // 清除文件选择值，允许更新后再次导入同名TXT。
+            event.currentTarget.value = "";
+            if (file) this.importFile(file);
+        });
+        this.updateImportStatus();
     }
     readForm(settingObj) {
-        const values = {
-            enableEmbyMatch: $("#enableEmbyMatch").is(":checked") ? YES : NO,
-            embyUrl: String($("#embyUrl").val() || "").trim(),
-            embyApiKey: String($("#embyApiKey").val() || "").trim(),
-            embyUserId: String($("#embyUserId").val() || "").trim()
-        }, config = this.getConfig(values);
-        if (config.enabled && config.error) {
-            show.error(config.error);
+        if (this.importing) {
+            show.error("正在导入入库清单，请完成后再保存设置。");
             return false;
         }
-        Object.assign(settingObj, values);
+        settingObj.enableLocalLibraryMatch = $("#enableLocalLibraryMatch").is(":checked") ? YES : NO;
+        delete settingObj.enableEmbyMatch;
+        delete settingObj.embyUrl;
+        delete settingObj.embyApiKey;
+        delete settingObj.embyUserId;
         return true;
     }
-    getConfig(settingObj) {
-        const config = {
-            enabled: settingObj.enableEmbyMatch === YES,
-            url: String(settingObj.embyUrl || "").trim(),
-            apiKey: String(settingObj.embyApiKey || "").trim(),
-            userId: String(settingObj.embyUserId || "").trim(),
-            error: ""
-        };
-        if (!config.enabled) return config;
-        if (!config.url || !config.apiKey || !config.userId) {
-            config.error = "启用 Emby 入库检测前，请填写服务器地址、接口密钥和用户 ID。";
-            return config;
+    readSnapshot() {
+        if (typeof GM_getValue !== "function") throw new Error("油猴存储不可用，请重新安装更新后的脚本。");
+        const snapshot = GM_getValue(this.snapshotKey, null);
+        if (snapshot === null) return null;
+        if (!snapshot || snapshot.version !== 1 || typeof snapshot.revision !== "string" || !snapshot.revision ||
+            typeof snapshot.importedAt !== "string" || !Number.isFinite(Date.parse(snapshot.importedAt)) ||
+            !Number.isInteger(snapshot.linkCount) || snapshot.linkCount < 0 || snapshot.linkCount > 100000 ||
+            !Array.isArray(snapshot.codes) || snapshot.codes.length > snapshot.linkCount ||
+            snapshot.codes.some(code => typeof code !== "string" || !code || this.normalizeCarNum(code) !== code) ||
+            new Set(snapshot.codes).size !== snapshot.codes.length) {
+            throw new Error("本地入库清单格式不正确，请重新导入工具导出的TXT。");
+        }
+        return snapshot;
+    }
+    updateImportStatus() {
+        $("#localLibraryImportBtn").prop("disabled", this.importing).text(this.importing ? "正在导入…" : "导入入库 TXT");
+        if (this.importing) {
+            $("#localLibraryImportStatus").text("正在读取和核对TXT，完成后才会替换旧清单…");
+            return;
         }
         try {
-            const url = new URL(config.url);
-            if (![ "http:", "https:" ].includes(url.protocol) || url.username || url.password || url.search || url.hash || /\/web(?:\/|$)/i.test(url.pathname)) {
-                throw new Error();
-            }
-            config.url = url.href.replace(/\/+$/, "");
-        } catch {
-            config.error = "Emby 服务器地址无效，请填写以 http:// 或 https:// 开头的服务地址，可保留部署子路径。";
+            const snapshot = this.readSnapshot();
+            $("#localLibraryImportStatus").text(snapshot ?
+                `上次导入 ${snapshot.linkCount} 条链接，去重后 ${snapshot.codes.length} 个番号；导入时间：${new Date(snapshot.importedAt).toLocaleString("zh-CN", { hour12: false })}` :
+                "尚未导入入库清单，请先选择工具导出的TXT文件。");
+        } catch (error) {
+            $("#localLibraryImportStatus").text(error.message);
         }
-        if (/[\r\n]/.test(config.apiKey)) config.error = "Emby 接口密钥不能包含换行，请检查填写内容。";
-        return config;
+    }
+    normalizeCarNum(value) {
+        return String(value || "").trim().toUpperCase().replace(/(?:-(?:LTX|UC|C|U))+$/, "");
+    }
+    parseTxt(text) {
+        const codes = new Set, lines = text.split(/\r\n|\n|\r/);
+        let linkCount = 0;
+        for (let index = 0; index < lines.length; index++) {
+            const line = lines[index].trim();
+            if (!line) continue;
+            if (++linkCount > 100000) throw new Error("一次最多导入100000条链接，原清单未更改。");
+            try {
+                if (line.length > 16000) throw new Error("链接过长");
+                const parts = line.split("|");
+                if (parts.length < 6 || parts[0].toLowerCase() !== "ed2k://" || parts[1].toLowerCase() !== "file" || !parts.slice(5).includes("/")) {
+                    throw new Error("不是完整的ED2K文件链接");
+                }
+                const size = parts[3].replace(/^0+/, "");
+                if (!/^[0-9]+$/.test(parts[3]) || !size || size.length > 19 || size.length === 19 && size > "9223372036854775807") {
+                    throw new Error("文件大小无效");
+                }
+                if (!/^[0-9a-f]{32}$/i.test(parts[4])) throw new Error("文件哈希格式无效");
+                let filename;
+                try {
+                    filename = decodeURIComponent(parts[2].replace(/%(?![0-9a-f]{2})/gi, "%25")).trim();
+                } catch {
+                    throw new Error("文件名编码无效");
+                }
+                const dot = filename.lastIndexOf(".");
+                if (dot <= 0 || !/^\.[a-z0-9]{1,12}$/i.test(filename.slice(dot)) || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(filename)) {
+                    throw new Error("文件名或格式后缀无效");
+                }
+                const code = this.normalizeCarNum(filename.slice(0, dot));
+                if (!code) throw new Error("移除修饰后缀后没有有效番号");
+                codes.add(code);
+            } catch (error) {
+                throw new Error(`第${index + 1}行：${error.message}。请重新导出完整的TXT，原清单未更改。`);
+            }
+        }
+        return { linkCount: linkCount, codes: Array.from(codes) };
+    }
+    async importFile(file) {
+        if (!file || this.importing) return false;
+        this.importing = true;
+        this.updateImportStatus();
+        try {
+            if (!/\.txt$/i.test(file.name)) throw new Error("请选择工具导出的TXT文件，原清单未更改。");
+            if (file.size > 32 * 1024 * 1024) throw new Error("TXT文件不能超过32MB，原清单未更改。");
+            if (typeof GM_setValue !== "function") throw new Error("油猴存储不可用，请重新安装更新后的脚本。");
+            let text;
+            const buffer = await file.arrayBuffer();
+            try {
+                text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+            } catch {
+                throw new Error("TXT不是有效的UTF-8编码，请使用工具重新导出，原清单未更改。");
+            }
+            const parsed = this.parseTxt(text);
+            if (!parsed.linkCount && !window.confirm("这个TXT没有任何ED2K链接。继续导入将清空本地入库清单，并移除入库标记，是否继续？")) return false;
+            const snapshot = { version: 1, revision: crypto.randomUUID(), importedAt: new Date().toISOString(),
+                linkCount: parsed.linkCount, codes: parsed.codes };
+            // 完整解析后一次保存，只持久化番号和导入信息，不保存ED2K链接。
+            await GM_setValue(this.snapshotKey, snapshot);
+            this.refreshVersion++;
+            this.state = null;
+            show.ok(`入库清单已覆盖：${snapshot.linkCount}条链接，${snapshot.codes.length}个不同番号。`);
+            await this.matchMovieList();
+            return true;
+        } catch (error) {
+            show.error(`入库清单导入失败：${error.message || "请重新选择文件后重试。"}`);
+            return false;
+        } finally {
+            this.importing = false;
+            this.updateImportStatus();
+        }
     }
     handle() {
         if (!window.isListPage || window.isDetailPage) return;
@@ -6430,59 +6515,31 @@ class EmbyMatchPlugin extends BasePlugin {
         });
         this.matchMovieList();
     }
-    stopState(state) {
-        if (!state) return;
-        state.stopped = true;
-        state.queue.length = 0;
-        state.pending.clear();
-        for (const cancel of Array.from(state.requests)) cancel();
-    }
     removeTags() {
         document.querySelectorAll(".jhs-emby-tag").forEach(tag => tag.remove());
-    }
-    applySettings(settingObj) {
-        const config = this.getConfig(settingObj), key = JSON.stringify([ config.enabled, config.url, config.apiKey, config.userId ]);
-        if (!this.state || this.state.key !== key) {
-            this.stopState(this.state);
-            this.removeTags();
-            this.state = {
-                key: key,
-                config: config,
-                cache: new Map,
-                pending: new Map,
-                queue: [],
-                requests: new Set,
-                active: 0,
-                stopped: false,
-                warned: false
-            };
-        }
-        this.state.tagPosition = settingObj.tagPosition || "rightTop";
-        return this.state;
-    }
-    normalizeCarNum(value) {
-        return String(value || "").trim().toUpperCase();
     }
     async matchMovieList(movieList) {
         const version = ++this.refreshVersion;
         if (!window.isListPage || window.isDetailPage) {
-            this.stopState(this.state);
             this.state = null;
             this.removeTags();
             return;
         }
         try {
-            // 每次读取已保存配置，避免切换服务器后沿用旧的查询结果。
             const settingObj = await storageManager.forage.getItem(storageManager.setting_key) || {};
             if (version !== this.refreshVersion) return;
+            const snapshot = this.readSnapshot(), enabled = settingObj.enableLocalLibraryMatch !== NO,
+                key = JSON.stringify([ enabled, snapshot && snapshot.revision ]);
             this.storageErrorShown = false;
-            const state = this.applySettings(settingObj);
-            if (!state.config.enabled) return;
-            if (state.config.error) {
-                this.failState(state, state.config.error);
-                return;
+            if (!this.state || this.state.key !== key) {
+                this.removeTags();
+                this.state = { key: key, config: { enabled: enabled }, codes: new Set(snapshot ? snapshot.codes : []) };
             }
-            const elements = movieList || $(this.getSelector().itemSelector).toArray();
+            const state = this.state;
+            state.tagPosition = settingObj.tagPosition || "rightTop";
+            if (!enabled) return;
+            // 本地匹配核对当前整个列表，避免追加分页或更换清单后遗留旧标记。
+            const elements = $(this.getSelector().itemSelector).toArray();
             for (const element of elements) {
                 if (!element.isConnected) continue;
                 const oldTag = element.querySelector(".jhs-emby-tag");
@@ -6498,126 +6555,17 @@ class EmbyMatchPlugin extends BasePlugin {
                     continue;
                 }
                 if (oldTag && oldTag.dataset.embyCarNum !== carNum) oldTag.remove();
-                if (state.cache.has(carNum)) {
-                    this.renderTag(element, carNum, state.cache.get(carNum), state);
-                } else if (!state.stopped) {
-                    if (!state.pending.has(carNum)) {
-                        state.pending.set(carNum, new Set);
-                        state.queue.push(carNum);
-                    }
-                    state.pending.get(carNum).add(element);
-                }
+                this.renderTag(element, carNum, state.codes.has(carNum), state);
             }
-            this.drainQueue(state);
-        } catch {
+        } catch (error) {
             if (version !== this.refreshVersion) return;
-            this.stopState(this.state);
+            this.state = null;
+            this.removeTags();
             if (!this.storageErrorShown) {
                 this.storageErrorShown = true;
-                show.error("读取 Emby 入库检测配置失败，请刷新页面重试。");
+                show.error(`读取本地入库清单失败：${error.message || "请刷新页面或重新导入TXT。"}`);
             }
         }
-    }
-    drainQueue(state) {
-        if (this.state !== state || state.stopped || !state.config.enabled) return;
-        while (state.active < 3 && state.queue.length) {
-            const carNum = state.queue.shift(), elements = state.pending.get(carNum);
-            state.active++;
-            this.searchCarNum(carNum, state).then(found => {
-                if (this.state !== state || state.stopped) return;
-                state.cache.set(carNum, found);
-                for (const element of elements) this.renderTag(element, carNum, found, state);
-            }).catch(error => {
-                this.failState(state, error.message);
-            }).finally(() => {
-                state.pending.delete(carNum);
-                state.active--;
-                this.drainQueue(state);
-            });
-        }
-    }
-    failState(state, message) {
-        if (this.state !== state || state.stopped) return;
-        this.stopState(state);
-        if (!state.warned) {
-            state.warned = true;
-            show.error(`${message} 本页已暂停 Emby 检测，请检查配置后刷新页面重试。`);
-        }
-    }
-    async searchCarNum(carNum, state) {
-        const limit = 100;
-        let startIndex = 0;
-        while (this.state === state && !state.stopped) {
-            const params = new URLSearchParams({
-                Recursive: "true",
-                Filters: "IsNotFolder",
-                MediaTypes: "Video",
-                SearchTerm: carNum,
-                StartIndex: String(startIndex),
-                Limit: String(limit),
-                EnableUserData: "false",
-                EnableImages: "false"
-            }), url = `${state.config.url}/Users/${encodeURIComponent(state.config.userId)}/Items?${params}`;
-            const data = await this.requestItems(url, state);
-            // 搜索结果只是候选项，必须核对标题开头的完整番号。
-            if (data.Items.some(item => item && !item.IsFolder && (!item.MediaType || item.MediaType === "Video") && typeof item.Name === "string" && this.normalizeCarNum(item.Name.trim().split(/\s+/)[0]) === carNum)) return true;
-            if (!data.Items.length) return false;
-            startIndex += data.Items.length;
-            if (typeof data.TotalRecordCount === "number" && Number.isFinite(data.TotalRecordCount)) {
-                if (startIndex >= data.TotalRecordCount) return false;
-            } else if (data.Items.length < limit) return false;
-        }
-        return false;
-    }
-    requestItems(url, state) {
-        return new Promise((resolve, reject) => {
-            let request = null, settled = false;
-            const finish = (error, data) => {
-                if (settled) return;
-                settled = true;
-                state.requests.delete(cancel);
-                error ? reject(error) : resolve(data);
-            }, cancel = () => {
-                finish(new Error("Emby 查询已取消。"));
-                if (request && typeof request.abort === "function") {
-                    try {
-                        request.abort();
-                    } catch {}
-                }
-            };
-            state.requests.add(cancel);
-            try {
-                request = GM_xmlhttpRequest({
-                    method: "GET",
-                    url: url,
-                    headers: {
-                        "X-Emby-Token": state.config.apiKey,
-                        Accept: "application/json"
-                    },
-                    anonymous: true,
-                    timeout: 1e4,
-                    onload: response => {
-                        if (response.status < 200 || response.status >= 300) {
-                            const message = [ 401, 403 ].includes(response.status) ? "Emby 接口密钥无效或没有访问权限。" : `Emby 查询失败，状态码：${response.status}。请检查服务器地址和用户 ID。`;
-                            finish(new Error(message));
-                            return;
-                        }
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (!data || !Array.isArray(data.Items)) throw new Error();
-                            finish(null, data);
-                        } catch {
-                            finish(new Error("Emby 返回的数据格式不正确。"));
-                        }
-                    },
-                    onerror: () => finish(new Error("无法连接 Emby 服务器。")),
-                    ontimeout: () => finish(new Error("Emby 查询超时。")),
-                    onabort: () => finish(new Error("Emby 查询已取消。"))
-                });
-            } catch {
-                finish(new Error("Emby 查询无法发送。"));
-            }
-        });
     }
     renderTag(element, carNum, found, state) {
         if (this.state !== state || !state.config.enabled || !element.isConnected || window.isDetailPage) return;
