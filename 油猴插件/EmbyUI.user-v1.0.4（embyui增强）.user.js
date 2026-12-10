@@ -2,8 +2,8 @@
 // @name         Emby Media Info Enhancer (Strict Colorized)
 // @name:zh-CN   Emby 媒体信息UI增强
 // @namespace    https://github.com/kjtsune/embyToLocalPlayer
-// @version      4.0.0
-// @description  严格复刻原版逻辑，仅移除播放功能并添加颜色区分。第一行文件名(蓝)，第二行原始，第三行路径(橙)。
+// @version      4.1.0
+// @description  严格复刻原版逻辑，仅移除播放功能并添加颜色区分。第一行文件名(蓝)，第二行原始，第三行路径(橙)。主海报候选支持豆瓣置顶。
 // @author       Modified by User
 // @match        *://*/web/index.html*
 // @match        *://*/*/web/index.html*
@@ -17,7 +17,9 @@
     'use strict';
 
     // --- 1. 核心变量与辅助函数 (保留原版) ---
-    injectGlassStyles();
+    // 页面头部可能尚未创建，先让海报请求拦截完成初始化。
+    if (document.head) injectGlassStyles();
+    else document.addEventListener('DOMContentLoaded', injectGlassStyles, { once: true });
     let allItemDataCache = {};
     const originFetch = unsafeWindow.fetch;
 
@@ -252,11 +254,138 @@
 
     // --- 3. 拦截 Fetch (保留原版缓存与触发逻辑) ---
 
+    // 豆瓣主海报置顶。仅保留当前条目和筛选条件下的分页结果。
+    let activePosterSearch;
+
+    function* posterPageOffsets(pageSize, total) {
+        yield 0;
+        if (!Number.isSafeInteger(total) || total <= pageSize) return;
+
+        // 神医助手补入的豆瓣海报通常在末页，未找到时再查中间页。
+        const lastStart = Math.floor((total - 1) / pageSize) * pageSize;
+        yield lastStart;
+        for (let start = pageSize; start < lastStart; start += pageSize) {
+            yield start;
+        }
+    }
+
+    async function findDoubanPoster(firstPage, readPage) {
+        const { data } = await firstPage;
+        if (!data?.Images.length) return null;
+
+        for (const start of posterPageOffsets(data.Images.length, data.TotalRecordCount)) {
+            const page = start === 0 ? data : (await readPage(start)).data;
+            if (!page) return null;
+            const index = page.Images.findIndex(image => image?.ProviderName?.toLowerCase() === 'douban');
+            if (index >= 0) return { index: start + index, image: page.Images[index] };
+            // 中间页提前结束时，总数可能已过期，不必再查询更远的空页。
+            const pageSize = data.Images.length;
+            if (page.Images.length < pageSize && start + pageSize < data.TotalRecordCount) return null;
+        }
+        return null;
+    }
+
+    async function fetchPosterPage(input, options, url) {
+        const names = new Map(Array.from(url.searchParams.keys(), name => [name.toLowerCase(), name]));
+        const params = url.searchParams;
+        if (params.get(names.get('type') || 'Type')?.toLowerCase() !== 'primary') {
+            return originFetch(input, options);
+        }
+        const startName = names.get('startindex') || 'StartIndex';
+        const limitName = names.get('limit') || 'Limit';
+        const start = Number(params.get(startName) || 0);
+        const limit = params.has(limitName) ? Number(params.get(limitName)) : null;
+        if (!Number.isSafeInteger(start) || start < 0 ||
+            (limit !== null && (!Number.isSafeInteger(limit) || limit < 1))) {
+            return originFetch(input, options);
+        }
+
+        const request = new unsafeWindow.Request(input.url ? input : url.href, options);
+        const query = new URL(url.href);
+        query.hash = '';
+        query.searchParams.delete(startName);
+        query.searchParams.delete(limitName);
+        query.searchParams.sort();
+        const key = JSON.stringify([query.href, request.credentials, Array.from(request.headers)]);
+        if (start === 0 || activePosterSearch?.key !== key || activePosterSearch.signal.aborted) {
+            activePosterSearch = { key, signal: request.signal, pages: new Map(), preceding: new Map() };
+        }
+        const search = activePosterSearch;
+
+        async function readPage(offset, size = limit) {
+            const pageKey = offset + '/' + size;
+            if (search.pages.has(pageKey)) return search.pages.get(pageKey);
+
+            let pageRequest = request;
+            if (offset !== start || size !== limit) {
+                const pageUrl = new URL(url.href);
+                pageUrl.searchParams.set(startName, offset);
+                if (size !== null) pageUrl.searchParams.set(limitName, size);
+                pageRequest = new unsafeWindow.Request(pageUrl.href, request);
+            }
+            const response = await originFetch(pageRequest);
+            const data = response.ok ? await response.clone().json().catch(() => null) : null;
+            if (!Array.isArray(data?.Images)) return { response, data: null };
+
+            const page = { response, data };
+            search.pages.set(pageKey, page);
+            if (data.Images.length) {
+                search.preceding.set(offset + data.Images.length, data.Images[data.Images.length - 1]);
+            }
+            return page;
+        }
+
+        const currentPage = readPage(start);
+        if (!search.pin) {
+            const firstPage = start === 0 ? currentPage : readPage(0);
+            // 补查失败时，本次列表沿用原顺序，重新打开弹窗会重新查询。
+            search.pin = findDoubanPoster(firstPage, readPage).catch(() => null);
+        }
+        const [page, pin] = await Promise.all([currentPage, search.pin]);
+        request.signal.throwIfAborted();
+        if (!page.data?.Images.length || !pin || pin.index === 0 || start > pin.index) {
+            return page.response.clone();
+        }
+
+        // 豆瓣移到首位后，原位置之前的每一页都从上一张海报接起。
+        let leading = pin.image;
+        if (start > 0) {
+            leading = search.preceding.get(start);
+            if (!leading) {
+                // 虚拟滚动可以直接跳页，此时只补取缺少的那一张。
+                const previous = await readPage(start - 1, 1);
+                request.signal.throwIfAborted();
+                if (!previous.response.ok) return previous.response.clone();
+                leading = previous.data?.Images[0];
+                if (!leading) throw new Error('未能取得衔接分页所需的海报');
+            }
+        }
+        const images = page.data.Images.slice();
+        // 豆瓣在本页就移走原位置，否则将本页最后一张顺延到下一页。
+        images.splice(Math.min(pin.index - start, images.length - 1), 1);
+        images.unshift(leading);
+        const headers = new unsafeWindow.Headers(page.response.headers);
+        headers.delete('Content-Length');
+        headers.delete('Content-Encoding');
+        headers.delete('ETag');
+        return new unsafeWindow.Response(JSON.stringify({ ...page.data, Images: images }), {
+            status: page.response.status,
+            statusText: page.response.statusText,
+            headers
+        });
+    }
+
     let itemInfoRe = /\/Items\/(\w+)\?/;
 
     unsafeWindow.fetch = async (input, options) => {
         let isStrInput = typeof input === 'string';
-        let urlStr = isStrInput ? input : input.url;
+        let urlStr = isStrInput ? input : input.url || input.href;
+
+        // 只调整读取主海报候选的请求，选用海报仍交给原来的下载接口。
+        if (/(?:^|\/)Items\/[^/?#]+\/RemoteImages\/?$/i.test(urlStr.split(/[?#]/, 1)[0]) &&
+            (options?.method || input.method || 'GET').toUpperCase() === 'GET') {
+            return fetchPosterPage(input, options, new URL(urlStr, document.baseURI));
+        }
 
         // 1. 缓存 Item 数据 (为了 _addOpenFolderElement 能拿到 Path)
         if (urlStr.match(itemInfoRe)) {
