@@ -3,7 +3,7 @@
 // @name:zh-CN   Emby 媒体信息UI增强
 // @namespace    https://github.com/kjtsune/embyToLocalPlayer
 // @version      4.3.1
-// @description  首页按媒体库交替轮播最新与随机影片，可在油猴菜单设置。媒体信息第一行显示文件名（蓝色），第二行保留原信息，第三行显示路径（橙色）。主海报候选支持豆瓣置顶。
+// @description  首页轮播最新与随机影片，取片后打乱媒体库和影片顺序，可在油猴菜单设置。媒体信息第一行显示文件名（蓝色），第二行保留原信息，第三行显示路径（橙色）。主海报候选支持豆瓣置顶。
 // @author       Modified by User
 // @match        *://*/web/index.html*
 // @match        *://*/*/web/index.html*
@@ -2774,7 +2774,8 @@ div.dialogContainer {
 			slides.push(item);
 			if (random[i]) slides.push(random[i]);
 		});
-		return slides;
+		// 取片后只打乱一次，页面内复用片单时保持这份顺序。
+		return this.getRandomArrayElements(slides, slides.length);
 	}
 
 	static async getLibItems(settings) {
@@ -2800,7 +2801,8 @@ div.dialogContainer {
 			groups.push(...batch.filter(Boolean));
 		}
 		if (failed && !groups.length) throw new Error("暂时无法取得轮播媒体");
-		return groups.sort((a, b) => this.getNewestItemTime(b.data) - this.getNewestItemTime(a.data));
+		// 媒体库顺序也随本次取片随机排列。
+		return this.getRandomArrayElements(groups, groups.length);
 	}
 
 	static getImageUrl(item, options) {
