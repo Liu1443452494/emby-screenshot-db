@@ -626,5 +626,12 @@
     "image_path": "https://img3.doubanio.com/view/celebrity/m/public/p33650.webp",
     "last_updated": "2026-07-10T08:01:45.640535Z",
     "douban_avatar_url": "https://img3.doubanio.com/view/celebrity/m/public/p33650.webp"
+  },
+  "1865921": {
+    "actor_name": "陈瑶",
+    "source": "tmdb",
+    "image_path": "/klZQ6jthZOviviQUOHKccYMVSah.jpg",
+    "last_updated": "2026-07-30T08:00:28.355124Z",
+    "douban_avatar_url": "https://img3.doubanio.com/view/personage/m/public/dc2aea3ed7129d10ca66f0e9d6469d02.jpg"
   }
 }
