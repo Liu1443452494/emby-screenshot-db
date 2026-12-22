@@ -57,7 +57,9 @@
     }
     function validate(cfg) {
         if (!/^[1-9]\d*$/.test(cfg.folder)) normalizePath(cfg.folder);
-        if (!cfg.link) return;
+        if (cfg.link) validateMp(cfg);
+    }
+    function validateMp(cfg) {
         mpBase(cfg.base);
         if (!cfg.key) fail('请填写 MP 的 API 密钥。');
         if (!cfg[cfg.active].storage) fail('请读取并选择 MP 存储实例，或填写该存储的实例 ID。');
@@ -110,7 +112,7 @@
         return null;
     }
     function readCard() {
-        const id = location.pathname.match(/^\/resource\/([^/]+)\/?$/)?.[1];
+        const id = location.pathname.match(/^\/resource\/(?:115\/)?([^/]+)\/?$/)?.[1];
         if (!id) return null;
         const detail = [...document.links].find(a => a.origin === location.origin &&
             /^\/(movie|tv)\//.test(a.pathname) && a.textContent.includes('返回影视详情'));
@@ -238,18 +240,20 @@
     async function submitEd(links, cid, tag) {
         const auth = await request('https://115.com/?ct=offline&ac=space', '检查 115 云下载');
         if (!auth.sign || !auth.time) fail('请先在当前浏览器登录 115，再检查云下载权限。');
+        const expected = [];
         for (let i = 0; i < links.length; i += 20) {
             const part = links.slice(i, i + 20);
             const body = { wp_path_id: cid, sign: auth.sign, time: auth.time };
             const single = part.length === 1;
             part.forEach((link, n) => {
                 // 只替换提交副本的文件名，沿用原链接的编码方式，保留大小、哈希及附加字段。
-                let url = link.url;
+                let { url, name } = link;
                 if (tag && video.test(link.name)) {
-                    const name = taggedName(link.name, tag);
+                    name = taggedName(link.name, tag);
                     url = url.replace(/^(ed2k:\/\/\|file\|)([^|]+)/i, (_, prefix, raw) =>
                         prefix + (raw === link.name ? name : encodeURIComponent(name)));
                 }
+                expected.push({ name });
                 body[single ? 'url' : 'url[' + n + ']'] = url;
             });
             const result = await request(offline + (single ? 'add_task_url' : 'add_task_urls'),
@@ -261,6 +265,30 @@
             const failed = rows.filter(r => !r || ![true, 1, '1'].includes(r.state));
             if (failed.length) fail('云下载本批 ' + failed.length + ' 条未成功，已停止后续操作，请在 115 核实。');
         }
+        return expected;
+    }
+    function countEdFiles(fresh, expected) {
+        // 先按原名匹配整批文件，再仅为比较忽略空白。两边的文件名和提交链接都不改写。
+        const files = fresh.filter(item => !item.dir);
+        const pending = new Set(expected);
+        const used = new Set();
+        for (const key of [name => name, name => name.replace(/[ \t\u3000\u00a0]/g, '')]) {
+            const candidates = new Map();
+            for (const item of pending) {
+                const name = key(item.name);
+                const matches = files.filter(f => !used.has(f.id) && key(f.name) === name);
+                if (matches.length !== 1) continue;
+                const id = matches[0].id;
+                // 多条链接指向同一个候选时，不能把同一文件重复计入进度。
+                candidates.set(id, candidates.has(id) ? null : item);
+            }
+            for (const [id, item] of candidates) {
+                if (!item) continue;
+                used.add(id);
+                pending.delete(item);
+            }
+        }
+        return used.size;
     }
     async function untilReady(fn, message) {
         for (const ms of [0, 2000, 3000, 5000, 10000]) {
@@ -270,35 +298,35 @@
         }
         fail(message);
     }
-    async function newItems(cid, before, expected) {
-        return untilReady(async () => {
-            const fresh = (await list(cid)).filter(x => !before.has(x.id));
-            const matches = expected.map(item => {
-                const options = fresh.filter(f => f.dir === !!item.dir &&
-                    item.name === f.name &&
-                    (f.dir || ((!item.size || f.size === item.size) && (!item.sha || !f.sha || f.sha === item.sha))));
-                if (options.length > 1) fail('发现多个同名候选，已停止标记和整理。');
-                return options[0];
-            });
-            if (matches.some(x => !x)) return;
-            if (new Set(matches.map(x => x.id)).size !== matches.length) fail('无法唯一定位本批资源。');
-            return matches;
-        }, '转存已提交，暂未找到对应的新文件。未改名、未整理，请在 115 核实。');
+    // 无法唯一定位时立即停止，不能等某个候选消失后再对另一个文件改名。
+    class ShareConflict extends Error {}
+    function newItems(fresh, expected) {
+        const matches = expected.map(item => {
+            const options = fresh.filter(f => f.dir === !!item.dir &&
+                item.name === f.name &&
+                (f.dir || ((!item.size || f.size === item.size) && (!item.sha || !f.sha || f.sha === item.sha))));
+            if (options.length > 1) throw new ShareConflict('发现多个同名候选，无法确定转存文件。');
+            return options[0];
+        });
+        if (matches.some(x => !x)) return;
+        if (new Set(matches.map(x => x.id)).size !== matches.length) throw new ShareConflict('无法唯一定位本批资源。');
+        return matches;
     }
     const video = /\.(?:mkv|mp4|avi|mov|m4v|ts|m2ts|wmv|flv|webm|mpg|mpeg|iso|rmvb)$/i;
-    async function movieFile(items) {
+    async function movieFile(items, requireSingle) {
         const queue = items.map(item => ({ item, parents: [] }));
         let found;
         let visited = 0;
         while (queue.length) {
             const { item, parents } = queue.shift();
             if (item.dir) {
-                if (++visited > 30) fail('本次转存的子目录过多，无法安全确定电影主文件。');
+                if (++visited > 30) throw new ShareConflict('本次转存的子目录过多，无法核实视频文件。');
                 const children = await list(item.id);
-                if (!children.length) return null;
+                if (!children.length && requireSingle) return null;
                 for (const child of children) queue.push({ item: { ...child, parent: item.id }, parents: [...parents, item.name] });
             } else if (video.test(item.name)) {
-                if (found) fail('本次资源包含多个视频，未猜测版本，未标记或整理。');
+                if (!requireSingle) return { item, parents };
+                if (found) throw new ShareConflict('本次资源包含多个视频，未猜测版本，未标记或整理。');
                 found = { item, parents };
             }
         }
@@ -310,9 +338,7 @@
         if (dot <= 0) fail('无法确定文件扩展名。');
         return name.slice(0, dot).replace(/\[ZM=[^\[\]]+\]$/, '') + '[ZM=' + tag + ']' + name.slice(dot);
     }
-    async function markMovie(cid, roots, tag) {
-        // 分享目录可能先于其中的视频出现，找到电影文件后才执行改名。
-        const found = await untilReady(() => movieFile(roots), '转存后未找到可标记的电影文件，未改名、未整理。');
+    async function markMovie(cid, found, tag) {
         const { item } = found;
         const name = taggedName(item.name, tag);
         if (name === item.name) return found;
@@ -328,6 +354,74 @@
         return found;
     }
 
+    // 检查和倒计时共用绝对时间，目录请求的耗时不叠加到下一次等待。
+    async function waitUntil(target, end, report, message, tone, checkAction = '') {
+        for (let left = target - performance.now(); left > 0; left = target - performance.now()) {
+            const seconds = Math.ceil(left / 1000);
+            const hints = [];
+            if (checkAction) hints.push(seconds + ' 秒后' + checkAction);
+            if (end && !(checkAction && end === target)) {
+                hints.push('距自动整理 ' + Math.ceil((end - target + left) / 1000) + ' 秒');
+            }
+            report(message + '\n' + hints.join(' · '), tone);
+            // 只更新本地提示，下一次目录请求仍在原定检查时间发出。
+            await wait(Math.ceil(left - (seconds - 1) * 1000));
+        }
+    }
+    async function waitForFiles(cid, before, expected, share, label, cfg, report, start) {
+        const delay = !share && cfg.link ? delaySeconds(cfg.delay) : 0;
+        const end = delay ? start + delay * 1000 : 0;
+        const checks = share ? [0, 10, 20, 30] : [10, 20, 30];
+        // 延迟为 30 秒时，第三次检查就是最终检查，必须等它返回再决定是否整理。
+        if (delay > 30) checks.push(delay);
+        let message = share ? '已提交转存，等待文件到达。' : '已提交云下载，等待文件到达。';
+        let tone = '';
+        for (const [index, seconds] of checks.entries()) {
+            const target = start + seconds * 1000;
+            // 上次请求跨过的中间检查点不补发，保留第 30 秒和到期时的判断。
+            if (seconds > 0 && seconds < 30 && performance.now() > target) continue;
+            let checkAction = '';
+            if (seconds <= 30) {
+                if (target === end) checkAction = '最终检查并判断是否整理';
+                else if (seconds === 30 && !end) checkAction = '最后一次检查';
+                else checkAction = index ? '再次检查' : '检查文件';
+            }
+            await waitUntil(target, end, report, message, tone, checkAction);
+            // 后台标签页恢复时只执行最近到期的检查。
+            if (seconds < 30 && performance.now() >= target + 10000) continue;
+            if (seconds === 30 && delay > 30 && performance.now() >= end) continue;
+            report(seconds > 30 ? '正在进行整理前的最终检查…' : '正在检查 115 目录…');
+            try {
+                const fresh = (await list(cid)).filter(item => !before.has(item.id));
+                if (share) {
+                    const roots = newItems(fresh, expected);
+                    // 分享目录可能先于视频出现。只有需要标记的电影才要求唯一主文件。
+                    if (roots && !label && roots.every(item => !item.dir)) return { message: '转存文件已到达。' };
+                    const found = roots && await movieFile(roots, !!label);
+                    if (found) return { found, message: '转存文件已到达。' };
+                    message = '暂未检测到本次转存的视频文件。';
+                } else {
+                    const count = countEdFiles(fresh, expected);
+                    message = '已检测到 ' + count + '/' + expected.length + ' 个文件。';
+                    if (count === expected.length) return { end, message };
+                }
+                tone = '';
+            } catch (err) {
+                message = '无法核实文件是否到达。' + err.message;
+                tone = 'warning';
+                if (err instanceof ShareConflict) break;
+            }
+            if (seconds === 30 && delay > 30) {
+                message += ' 到期时将复查。';
+                tone = 'warning';
+            } else if (seconds < 30) {
+                message += ' 已检查 ' + (index + 1) + '/' + (share ? 4 : 3) + ' 次。';
+            }
+        }
+        report(message + (cfg.link ? ' 已取消本次自动整理。' : '') + ' 请前往 115 核实。', 'warning');
+        return null;
+    }
+
     // 只指定来源目录，同一路径下的多条整理规则由 MP 自动匹配。
     function mpDir(storage, path) {
         return { storage, path: path + '/', name: path.split('/').at(-1), type: 'dir' };
@@ -335,47 +429,63 @@
     async function organize(cfg, report) {
         const selected = cfg[cfg.active];
         const source = mpDir(selected.storage, normalizePath(selected.path));
-        // 按截止时间显示倒计时，避免后台标签页的计时器节流逐秒累积误差。
-        const end = performance.now() + delaySeconds(cfg.delay) * 1000;
-        for (let left = end - performance.now(); left > 0; left = end - performance.now()) {
-            report(Math.ceil(left / 1000) + ' 秒后提交 MP 手动整理…');
-            await wait(Math.min(1000, Math.ceil(left)));
-        }
         report('已请求 MP 立即整理，正在等待结果…');
         // 前台整理会等待 MP 执行，单独为这次请求预留 10 分钟。
         const r = await mp(cfg, 'transfer/manual?background=false', { fileitem: source }, 600000);
         if (r.success !== true) fail('未取得 MP 整理回执，请在 MP 核实整理结果。');
     }
-    async function push(resource, tag, cfg, report) {
+    async function push(resource, tag, cfg, report, accepted) {
         validate(cfg);
         report('核对 115 保存目录…');
         const cid = await folderId(cfg.folder);
         const share = resource.share;
         const label = resource.type === 'movie' && resource.label !== null ? tag : '';
+        let expected, before;
         if (share) {
             report('读取分享…');
-            const expected = await list('0', share);
+            expected = await list('0', share);
             if (!expected.length) fail('分享目录为空。');
-            const before = label ? new Set((await list(cid)).map(x => x.id)) : null;
+        }
+        try {
+            before = new Set((await list(cid)).map(x => x.id));
+        } catch (err) {
+            // 分享改名必须能安全定位新增文件。其他推送即使无法检查也可照常提交。
+            if (share && label) throw err;
+        }
+        if (share) {
             report('正在转存…');
             const receipt = await disk('share/receive', { ...share, file_id: expected.map(x => x.id).join(','), cid }, '115 转存', true);
             if (![true, 1, '1'].includes(receipt.state)) fail('未取得 115 转存成功回执，请在网盘核实。');
-            if (label) {
-                report('查找本次转存的电影…');
-                const roots = await newItems(cid, before, expected);
-                report('添加并核实字幕标记…');
-                await markMovie(cid, roots, label);
-            }
         } else {
             report('提交 ' + resource.links.length + ' 条…');
-            await submitEd(resource.links, cid, label);
+            expected = await submitEd(resource.links, cid, label);
         }
-        if (cfg.link) {
-            await organize(cfg, report);
-            return '已提交一次 MP 整理，请在 MP 查看结果';
+        const start = performance.now();
+        accepted();
+        if (!before) {
+            report('已推送，未能读取推送前的目录，无法核实新增文件。' +
+                (cfg.link ? '已取消本次自动整理。' : '') + '请前往 115 核实。', 'warning');
+            return;
         }
-        if (!share) return '115 已接受 ' + resource.links.length + ' 条云下载任务';
-        return label ? '已保存并标记为「' + label + '」' : '115 已接受转存请求';
+        const arrived = await waitForFiles(cid, before, expected, share, label, cfg, report, start);
+        if (!arrived) return;
+        let message = arrived.message;
+        if (share && label) {
+            report('转存文件已到达，正在添加并核实字幕标记…');
+            try {
+                await markMovie(cid, arrived.found, label);
+            } catch (err) {
+                report('文件已转存，文件名修改失败或未能核实。' + err.message +
+                    (cfg.link ? ' 已取消本次自动整理。' : ' 请核实后再整理。'), 'error');
+                return;
+            }
+            message = '已转存并标记为「' + label + '」。';
+        }
+        if (!cfg.link) return report(message + ' 可手动执行整理。', 'success');
+        const end = arrived.end || performance.now() + delaySeconds(cfg.delay) * 1000;
+        await waitUntil(end, end, report, message, 'success');
+        await organize(cfg, report);
+        report('MP 已返回成功回执，请在 MP 查看整理结果。', 'success');
     }
 
     // 登录状态接口用 state=false 表示未登录。请求失败时保留未知状态，避免误报。
@@ -418,9 +528,9 @@
         :focus-visible{outline:2px solid #8375e7;outline-offset:2px}
         .row{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
         small,output{display:block;font-size:12px;color:#64647d;overflow-wrap:anywhere}
-        output{max-width:320px;text-align:right;background:#fafafe;border-radius:8px;margin-left:auto}
+        output{max-width:320px;text-align:right;background:#fafafe;border-radius:8px;margin-left:auto;white-space:pre-line}
         output:not(:empty){padding:6px 9px;margin-top:5px}
-        .error{color:#aa2738}
+        .error{color:#aa2738}.warning{color:#945100}.success{color:#08784e}
         dialog{font:inherit;color:inherit;background:white;border:0;border-radius:18px;width:min(530px,95vw);max-height:90vh;padding:22px;box-shadow:0 14px 60px #19133430}
         dialog::backdrop{background:#18163355}
         h2,h3{margin:0 0 10px}h3{font-size:15px;margin-top:17px;color:#594bbb}
@@ -434,8 +544,9 @@
         @media (prefers-reduced-motion:no-preference){
             #login115:is([data-state=online],[data-state=offline])::before{animation:breathe 2.4s ease-in-out infinite}
         }
-        label{display:block;margin:8px 0}input:not([type=checkbox]),textarea{display:block;width:100%;margin-top:4px}
-        textarea{resize:vertical}input[type=checkbox]{accent-color:#6255d9}
+        label{display:block;margin:8px 0}input:not([type=radio]),textarea{display:block;width:100%;margin-top:4px}
+        textarea{resize:vertical}input[type=radio]{accent-color:#6255d9}
+        .modes{justify-content:flex-start;gap:16px}
         .pair{display:grid;grid-template-columns:2fr 3fr;gap:10px}
         footer{position:sticky;bottom:-22px;background:white;padding:12px 0 4px}
     `;
@@ -457,11 +568,17 @@
                 <label>115 保存目录或目录 ID<input name="folder" placeholder="/视频/离线/01_MOVIEPILOT整理/" required></label>
                 <small>使用 115 中已存在的目录。请先在同一浏览器登录 115。</small>
                 <h3>MoviePilot 联动</h3>
-                <label><input type="checkbox" name="link"> 延迟触发一次手动整理</label>
-                <label>整理延迟 <select name="delay">
-                    <option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option>
-                </select></label>
-                <small>云下载全部提交成功或分享转存成功后开始计时。需要改名的分享在确认改名成功后开始计时。</small>
+                <div class="row modes" role="radiogroup" aria-label="整理模式">整理模式
+                    <label><input type="radio" name="mode" value="auto"> 自动整理</label>
+                    <label><input type="radio" name="mode" value="manual"> 手动整理</label>
+                </div>
+                <div id="delayOptions">
+                    <label>整理延迟 <select name="delay">
+                        <option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option>
+                    </select></label>
+                    <small>云下载全部提交后开始计时，到期仍未确认全部到达则取消本次整理。分享在确认文件到达并完成必要的改名后开始计时。</small>
+                </div>
+                <div id="manualHint"><small>手动模式只提示文件状态。转存完成后，可在资源卡片右上角点击「立即整理」。</small></div>
                 <small>会整理所填来源目录中的全部待处理文件。请只填专用中转目录，等待期间保留当前页面。</small>
                 <label>MP 服务地址<input name="base" placeholder="https://你的服务器" autocomplete="off"></label>
                 <label>MP API 密钥<input type="password" name="key" autocomplete="off"></label>
@@ -490,7 +607,14 @@
         const f = form.elements;
         const status = root.querySelector('[role=status]');
         f.folder.value = cfg.folder;
-        f.link.checked = cfg.link;
+        // 沿用旧设置，开启联动对应自动整理，关闭对应手动整理。
+        f.mode.value = cfg.link ? 'auto' : 'manual';
+        function showMode() {
+            root.querySelector('#delayOptions').hidden = f.mode.value !== 'auto';
+            root.querySelector('#manualHint').hidden = f.mode.value !== 'manual';
+        }
+        root.querySelector('.modes').onchange = showMode;
+        showMode();
         f.delay.value = String(delaySeconds(cfg.delay));
         f.active.value = cfg.active;
         f.base.value = cfg.base;
@@ -528,7 +652,7 @@
             e.preventDefault();
             if (!e.isTrusted) return;
             try {
-                const next = { ...auth(), folder: f.folder.value.trim(), link: f.link.checked, active: f.active.value,
+                const next = { ...auth(), folder: f.folder.value.trim(), link: f.mode.value === 'auto', active: f.active.value,
                     delay: delaySeconds(f.delay.value), labels: normalizeLabels(f.labels.value) };
                 for (const group of ['cd', 'direct']) {
                     next[group] = { storage: f[group + 'Id'].value.trim(), path: f[group + 'Path'].value.trim() };
@@ -549,7 +673,7 @@
     }
 
     // 只在本标签页保存各资源的手动选择。回退、局部重绘均不重复推送。
-    let ui, busy = false;
+    let ui, busy = false, manualBusy = false;
     const selected = new Map();
     const finished = new Map();
     function unmount() {
@@ -560,16 +684,38 @@
     }
     function mount(card, id) {
         const { host, root } = container('<div class="row"><select aria-label="电影字幕标签"></select>' +
-            '<button class="primary">推送至115</button><button title="推送设置" aria-label="推送设置">⚙</button></div>' +
-            '<output role="status" aria-live="polite"></output>');
+            '<button class="primary">推送至115</button><button title="立即执行一次 MP 手动整理，处理整个来源目录">立即整理</button>' +
+            '<button title="推送设置" aria-label="推送设置">⚙</button></div>' +
+            '<output role="status" aria-live="polite"></output><output role="status" aria-live="polite"></output>');
         const oldPosition = card.style.position;
         const positioned = ['static', ''].includes(getComputedStyle(card).position);
         if (positioned) card.style.position = 'relative';
         host.style.cssText = 'position:absolute;top:14px;right:16px;z-index:20;max-width:calc(100% - 32px)';
         const select = root.querySelector('select');
-        const [send, config] = root.querySelectorAll('button');
-        const status = root.querySelector('output');
+        const [send, manual, config] = root.querySelectorAll('button');
+        const [status, manualStatus] = root.querySelectorAll('output');
         config.onclick = e => { if (e.isTrusted) openSettings(); };
+        // 手动整理针对整个来源目录，文件检查和改名状态只作提示，互不覆盖。
+        manual.onclick = async e => {
+            if (!e.isTrusted || manualBusy) return;
+            const cfg = settings();
+            if (cfg.link) return refresh();
+            const feedback = (message, tone = '') => {
+                if (ui?.id !== id) return;
+                ui.manualStatus.className = tone;
+                ui.manualStatus.textContent = message;
+            };
+            try { validateMp(cfg); }
+            catch (err) { feedback(err.message, 'error'); openSettings(); return; }
+            manualBusy = true;
+            refresh();
+            try {
+                await organize(cfg, feedback);
+                feedback('MP 已返回成功回执，请在 MP 查看整理结果。', 'success');
+            } catch (err) {
+                feedback(err.message + ' 请先核实 MP 整理结果。', 'error');
+            } finally { manualBusy = false; refresh(); }
+        };
         select.onchange = () => {
             selected.set(id, select.value);
             GM_getTab(tab => {
@@ -586,27 +732,42 @@
             catch (err) { status.textContent = err.message; openSettings(); return; }
             const label = current.label === null ? '' : select.value;
             if (label && !cfg.labels.includes(label)) return refresh();
-            busy = true;
+            busy = id;
             status.className = '';
             refresh();
+            const report = (message, tone = '') => {
+                if (finished.has(id)) finished.set(id, { message, tone });
+                if (ui?.id !== id) return;
+                ui.status.className = tone;
+                ui.status.textContent = message;
+            };
             try {
-                const result = await push(current, label, cfg, msg => { status.textContent = msg; });
-                finished.set(id, result);
+                await push(current, label, cfg, report, () => {
+                    // 提交成功就禁止重复推送，后续检查超时或整理失败也不重发。
+                    finished.set(id, { message: '已推送，等待文件到达。', tone: '' });
+                    busy = false;
+                    refresh();
+                });
             } catch (err) {
-                status.className = 'error';
-                status.textContent = err.message + ' 请核对后再重试。';
-            } finally { busy = false; refresh(); }
+                report(err.message + (finished.has(id) ? ' 请核实整理结果。' : ' 请核对后再重试。'), 'error');
+            } finally {
+                if (busy === id) busy = false;
+                refresh();
+            }
         };
         card.append(host);
-        return { host, card, id, select, send, status, positioned, oldPosition };
+        return { host, card, id, select, send, manual, status, manualStatus, positioned, oldPosition };
     }
     function refresh() {
         const res = readCard();
         if (ui && (!ui.host.isConnected || res?.card !== ui.card || res?.id !== ui.id)) unmount();
         if (!res) return;
         if (!ui) ui = mount(res.card, res.id);
-        const { select, send, status } = ui;
-        const labels = settings().labels;
+        const { select, send, manual, status } = ui;
+        const { labels, link } = settings();
+        manual.hidden = link;
+        manual.disabled = manualBusy;
+        manual.textContent = manualBusy ? '整理中…' : '立即整理';
         const signature = JSON.stringify(labels);
         if (signature !== ui.signature) {
             select.replaceChildren(new Option('无特效', ''), ...labels.map(v => new Option(v, v)));
@@ -620,7 +781,10 @@
         select.disabled = busy || !!done;
         send.textContent = done ? '已推送' : busy ? '处理中…' : '推送至115';
         send.title = res.locked ? '请先手动解锁' : !res.ready ? '资源或链接尚未加载完整' : '';
-        if (done) status.textContent = done;
+        if (done) {
+            status.textContent = done.message;
+            status.className = done.tone;
+        }
     }
     let timer;
     function schedule() {
